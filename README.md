@@ -1,196 +1,251 @@
-# BOLDR SignalDesk
+<p align="center">
+  <img src="logo.png" alt="BOLDR logo" width="110">
+</p>
 
-BOLDR SignalDesk is an approval-first customer intelligence workflow for the BOLDR watch e-commerce challenge. It helps a small support team answer customer enquiries with source-backed drafts, block unsupported claims, create knowledge-gap records, draft FAQ updates, and turn repeated questions into marketing/product-page insight.
+<h1 align="center">BOLDR SignalDesk</h1>
 
-## What It Does
+<p align="center">
+  An approval-first customer intelligence workbench for a small watch e-commerce support team.
+</p>
 
-- Ingests customer enquiries from the demo chat UI or sample tickets.
-- Classifies intent and maps each enquiry to the required buyer personas.
-- Searches BOLDR's local FAQ, product reference, SOP, and rate-card sources.
-- Drafts customer replies only when evidence supports the answer.
-- Routes missing, risky, or order-specific questions to human review.
-- Offers two editable CS resolution suggestions for unresolved gaps: an attempted answer from attempted evidence and a safe customer-wording fallback.
-- Creates draft FAQ entries after a human adds a verified resolution.
-- Clusters recurring themes and generates monthly marketing intelligence.
-- Benchmarks internal themes against curated external watch-market signals.
+SignalDesk turns each customer enquiry into one of two things: a source-backed reply draft waiting for human approval, or a tracked knowledge gap that a person resolves and can turn into an FAQ entry. It also clusters support tickets into themes and a marketing brief, so recurring questions inform product pages and campaigns.
 
-## Judge Review Links
+It was built for the BOLDR watch e-commerce challenge and runs on the challenge's sample data: 70 support tickets, an FAQ, a product reference, a support SOP, and two rate cards.
 
-- [Submission summary](SUBMISSION.md)
-- [Workflow documentation with diagrams](WORKFLOW_DOCUMENTATION.md)
-- [Required 1-2 minute demo script](VIDEO_SCRIPT_1_2_MIN.md)
-- [Long-form video recording script](VIDEO_SCRIPT.md)
-- [Product requirements](docs/prd.md)
-- [Dataset guide](docs/sample-dataset.md)
-- [Implementation plan](implementation_plan.md)
-- [Responsible AI failure-mode matrix](docs/responsible-ai.md)
+**Contents:** [Why it exists](#why-it-exists) · [Architecture](#architecture) · [The core loop](#the-core-loop) · [Quick start](#quick-start) · [Demo walkthrough](#demo-walkthrough) · [Configuration](#configuration) · [Quality](#quality) · [Limitations](#limitations) · [Documentation](#documentation)
 
-## Tech Stack
+## Why it exists
 
-- Backend: FastAPI, Python 3.13, uv
-- Frontend: Next.js 15, React 19, TypeScript
-- AI provider path: GLM-5.1 through FPT AI Factory
-- Data mode: local challenge files in `Boldr Data/`
+A small support team answers the same questions repeatedly, searches several documents to do it, and risks guessing when the documents are silent. SignalDesk addresses this with three rules:
 
-The local demo does not require a database. `docker-compose.yml` is included for the planned Postgres/pgvector path, but judges can run the current app with only the backend and frontend commands below.
+1. **No evidence, no answer.** A customer reply is drafted only when BOLDR's own sources support it.
+2. **Nothing goes out unreviewed.** Replies and FAQ entries are drafts until a person approves them. The app does not send messages or publish content.
+3. **Gaps are useful.** An unanswerable question becomes a queue item with an owner, a priority, and a path to a new FAQ entry.
 
-## Prerequisites
+## Architecture
 
-Install:
+```mermaid
+flowchart LR
+    data[/"Boldr Data/<br/>CSV, PDF, DOCX"/]
 
-- Python 3.13+
-- uv
-- Node.js and npm
+    subgraph api["Backend: FastAPI, Pydantic, Python 3.13"]
+        ingest["Ingestion<br/>csv, pypdf, python-docx"]
+        retriever["EvidenceRetriever<br/>keyword and TF-IDF"]
+        enquiries["Enquiry workflow<br/>classify, gate, draft"]
+        insights["Insights<br/>themes, brief, scorecard"]
+        state[("In-memory<br/>state")]
+    end
 
-## Environment Setup
+    subgraph web["Frontend: Next.js 15, React 19"]
+        queues["Customer Chat, Approvals,<br/>CS Queue, Knowledge Base"]
+        intel["Marketing Intel,<br/>System Details"]
+    end
 
-Create the local environment file from the repo root:
+    glm["GLM-5.1 on FPT AI Factory<br/>optional, off by default"]
+
+    data --> ingest
+    ingest -->|"63 documents"| retriever
+    ingest -->|"70 tickets"| insights
+    retriever --> enquiries
+    enquiries <--> state
+    enquiries <-->|"REST / JSON"| queues
+    insights -->|"REST / JSON"| intel
+    enquiries <-.->|"httpx"| glm
+```
+
+| Layer | Technology | Responsibility |
+|---|---|---|
+| Frontend | Next.js 15 (App Router), React 19, TypeScript, lucide-react | Chat, review queues, and insight views |
+| API | FastAPI, Pydantic, pydantic-settings, Uvicorn | Typed endpoints, workflow state, rate limiting on new enquiries |
+| Ingestion | `csv`, pypdf, python-docx | Parse the source files into tickets, rate items, products, and text chunks |
+| Retrieval | Python standard library | Rank evidence by keyword overlap, TF-IDF cosine similarity, and source authority |
+| AI (optional) | GLM-5.1 through FPT AI Factory, httpx | Word supported replies and suggest gap resolutions |
+| Tooling | uv, pytest, ESLint, Playwright, GitHub Actions, Docker | Dependencies, tests, CI, and backend image |
+
+## The core loop
+
+This is what happens when an enquiry is posted to `POST /api/enquiries`. Classification, retrieval, and the decision to answer are deterministic. When live AI is on, the model words replies that have passed the evidence gate and can suggest resolution text for gaps. It never decides whether a question is answerable.
+
+```mermaid
+flowchart TD
+    post["POST /api/enquiries"] --> classify["classify_ticket()<br/>intent, persona, answerability"]
+    classify --> search["EvidenceRetriever.search_ticket()<br/>top 8 evidence cards"]
+    search --> gate{"judge_evidence_sufficiency()<br/>answerable, confidence at least 0.28,<br/>no unsupported theme?"}
+
+    gate -->|"Yes"| live{"AI_LIVE_ENABLED<br/>and API key set?"}
+    live -->|"Yes"| glm["GLM-5.1 chat completion<br/>DraftReplyOutput JSON"]
+    live -->|"No"| rules["compose_customer_reply()<br/>deterministic wording"]
+    glm --> valid{"Schema valid and cites<br/>supporting evidence IDs?"}
+    valid -->|"No, fallback on"| rules
+    valid -->|"Yes"| verify["verify_claims_against_evidence()<br/>and apply_soft_safety_gate()"]
+    rules -->|"Clean wording"| verify
+
+    verify -->|"No contradiction"| approvals["Approvals queue"]
+    approvals --> review{"Human review"}
+    review -->|"Approve or edit"| visible["Reply shown in Customer Chat"]
+    review -->|"Reject"| rejected["Reply withheld"]
+
+    gate -->|"No"| cs["CS Queue<br/>gap with owner and priority"]
+    valid -->|"No, fallback off"| cs
+    rules -->|"No clean wording"| cs
+    verify -->|"Contradiction"| cs
+
+    cs --> resolve["Human writes verified resolution<br/>two optional suggestions"]
+    resolve -->|"Reusable"| kb["KBDraftOutput<br/>FAQ entry draft"]
+    resolve -->|"One-off"| closed["Closed without FAQ entry"]
+    kb --> kbreview{"Human review"}
+    kbreview -->|"Approve"| added["Listed under Approved Additions"]
+    kbreview -->|"Reject"| dropped["Entry rejected"]
+    added -.->|"Planned: re-index"| search
+```
+
+**Source authority.** When sources overlap, retrieval favours them in this order:
+
+| Priority | Source | Used for |
+|---|---|---|
+| 1 | Engraving and servicing rate cards | Prices, limits, turnaround times |
+| 2 | Product reference | Specs, materials, compatibility, availability |
+| 3 | FAQ | Existing customer-facing answers |
+| 4 | SOP | Routing, escalation, tone |
+
+**Buyer personas.** Every enquiry maps to one of the five personas set by the challenge: Health-Conscious Buyer, Gifter, Enthusiast / Collector, Active / Outdoor Buyer, or Sustainability Advocate.
+
+**Marketing intelligence.** Separately from the live loop, the 70 sample tickets are grouped into nine themes. These feed a marketing brief and a comparison with a curated set of external watch-market signals.
+
+## Quick start
+
+You need Python 3.13+, [uv](https://docs.astral.sh/uv/), and Node.js 22 with npm. No database or API key is required.
+
+**1. Start the backend**
+
+```bash
+cd backend
+uv sync
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+**2. Start the frontend** in a second terminal
+
+```bash
+cd frontend
+npm ci
+npm run dev -- --hostname 127.0.0.1 --port 3000
+```
+
+**3. Open <http://127.0.0.1:3000>.** Interactive API documentation is at <http://127.0.0.1:8000/docs>.
+
+## Demo walkthrough
+
+1. Choose **Reset demo** in the settings menu, then ask a question the sources can answer in **Customer Chat**:
+
+   > Are BOLDR FKM straps BPA-free and safe for kids?
+
+2. In **Approvals**, check the draft against its evidence, then approve, edit, or reject it.
+3. Back in **Customer Chat**, ask a question the sources cannot answer:
+
+   > Do you offer carbon-neutral shipping or a strap recycling take-back program?
+
+4. In **CS Queue**, click **Suggest resolutions** for optional starting text, then edit and save the verified resolution.
+5. Draft an FAQ entry from it and review that entry, or close the case as a one-off.
+6. Open **Marketing Intel** for themes, the brief, and the external benchmark. **System Details**, in the settings menu, shows the evaluation scorecard.
+
+## Configuration
+
+The defaults work without a configuration file. To change backend settings, copy the template to the repository root and restart the backend:
 
 ```bash
 cp .env.example .env
 ```
 
-For normal judging and local testing, leave live AI disabled:
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_LIVE_ENABLED` | `false` | Use GLM-5.1 for reply drafts and resolution suggestions |
+| `FPT_AI_API_KEY` | empty | FPT AI Factory key, required for live AI |
+| `FPT_AI_BASE_URL` | `https://mkp-api.fptcloud.com/v1` | Model endpoint |
+| `GLM_MODEL` | `GLM-5.1` | Model name |
+| `AI_DETERMINISTIC_FALLBACK_ENABLED` | `false` | If a live draft fails, use deterministic wording instead of routing to the CS Queue |
+| `CORS_ORIGINS` | local ports | Allowed frontend origins, comma-separated |
+| `PUBLIC_ENQUIRY_RATE_LIMIT` | `30` | New enquiries allowed per client in each 60-second window |
+
+The frontend calls port 8000 on the local host by default. To use another backend, set `NEXT_PUBLIC_API_BASE_URL` in the frontend's environment:
 
 ```bash
-AI_LIVE_ENABLED=false
+NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:9000 npm run dev
 ```
 
-This is the safe default. The app and tests still run because the workflow has deterministic/offline paths and validated fake-provider tests.
+Never commit `.env` or put a key in a `NEXT_PUBLIC_*` variable, since those are exposed to the browser.
 
-To smoke-test live GLM-5.1 through FPT AI Factory, edit `.env`:
+## Quality
+
+The scorecard at `GET /api/evaluation/scorecard` runs the workflow over the 70 sample tickets. These results use the deterministic path, with live AI off:
+
+| Metric | Result | Target |
+|---|---:|---:|
+| Answerability accuracy against ticket labels | 95.7% | 90% |
+| Escalation routing accuracy against ticket labels | 87.1% | 90% |
+| Answerable tickets with retrieved evidence | 100% (47 of 47) | 100% |
+| Guardrail failures | 0 | 0 |
+| Golden scenarios passed | 6 of 6 | 6 of 6 |
+| Useful abstention rate | 88.5% | 90% |
+
+Of the 70 tickets, 44 produce a customer reply draft, 10 a holding reply, and 16 an internal note. Escalation routing and useful abstention fall short of target, and the scorecard reports both as documented exceptions. The rules were developed against this same sample, so these figures do not predict accuracy on unseen enquiries.
+
+Run the checks locally:
 
 ```bash
-FPT_AI_API_KEY=your_fpt_ai_factory_key_here
-FPT_AI_BASE_URL=https://mkp-api.fptcloud.com/v1
-GLM_MODEL=GLM-5.1
-AI_LIVE_ENABLED=true
+# from backend/
+uv run pytest
+uv run python scripts/ci_quality_gate.py
+
+# from frontend/
+npm run typecheck
+npm run lint
 ```
 
-Do not commit `.env`.
+GitHub Actions runs all four on every push and pull request. The quality gate fails the build if there are guardrail failures, a golden scenario breaks, evidence coverage drops below 100%, or the false-safe rate exceeds 1%.
 
-## Run Locally
+## Limitations
 
-Use two terminal windows.
+- **State is in memory.** Enquiries, approvals, and gap resolutions are lost when the backend restarts. `docker-compose.yml` defines a Postgres/pgvector container for planned persistence, but the app does not use it yet.
+- **Approved FAQ entries are not searchable yet.** They appear in the Knowledge Base view, but retrieval still uses only the original source files.
+- **Retrieval is lexical.** It uses TF-IDF rather than embeddings, and blocks known unsupported themes from a fixed list.
+- **Claim verification is a heuristic.** It checks word overlap and source authority, so human review remains the real safeguard.
+- **There are no live integrations.** Order questions go to a person because Shopify and carrier systems are not connected. External market signals are a curated snapshot, not a live feed.
+- **There is no authentication.** Add access control before using real customer data.
 
-Terminal 1: start the backend.
-
-```bash
-cd backend
-uv sync
-env UV_CACHE_DIR=.uv-cache uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-Check the backend:
-
-```bash
-curl http://127.0.0.1:8000/health
-```
-
-Terminal 2: start the frontend.
-
-```bash
-cd frontend
-npm install
-npm run dev -- --hostname 127.0.0.1 --port 3000
-```
-
-Open:
+## Project structure
 
 ```text
-http://127.0.0.1:3000
+.
+├── backend/
+│   ├── app/
+│   │   ├── api/            HTTP routes
+│   │   ├── core/           Settings and rate limiting
+│   │   ├── ingest/         Source file parsing
+│   │   ├── intelligence/   Classifier, retrieval, drafting, AI provider
+│   │   ├── models/         Pydantic schemas
+│   │   └── services/       Workflow, insights, evaluation, benchmark
+│   ├── scripts/            CI quality gate
+│   └── tests/              pytest suite
+├── frontend/
+│   ├── app/                Next.js pages, styles, and server-side FPT proxy
+│   ├── components/         Workspace, queues, and insight views
+│   ├── lib/                Typed API client
+│   └── tests/              Playwright UI checks
+├── Boldr Data/             Challenge source files
+└── docs/                   Product and reference documentation
 ```
 
-The top-right app status should show that the backend is connected.
+## Documentation
 
-## Suggested Demo Path
-
-Before each run, click `Reset demo` in Customer Chat.
-
-1. Open `Customer Chat`.
-2. Ask an answerable question:
-   ```text
-   Are BOLDR FKM straps BPA-free and safe for kids?
-   ```
-3. Open `Approvals` and review the draft plus evidence.
-4. Ask a knowledge-gap question:
-   ```text
-   Do you offer carbon-neutral shipping or a strap recycling take-back program?
-   ```
-5. Open `CS Queue`, use `Suggest resolutions` beside `Verified Resolution` if helpful, edit the chosen wording, then resolve the gap.
-6. Draft a KB entry or close the one-off case.
-7. Open `Marketing Intel` to see theme clustering, monthly brief, and external benchmark.
-8. Open `System Details` to see source proof and evaluation metrics.
-
-Demo reset is also available through the API:
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/enquiries/reset
-```
-
-## Verification Commands
-
-Backend tests:
-
-```bash
-cd backend
-env UV_CACHE_DIR=.uv-cache uv run pytest
-```
-
-Frontend checks:
-
-```bash
-cd frontend
-npm run lint
-npm run typecheck
-```
-
-Optional backend smoke checks:
-
-```bash
-curl http://127.0.0.1:8000/api/workflow/overview
-curl http://127.0.0.1:8000/api/evaluation/scorecard
-curl http://127.0.0.1:8000/api/external/benchmarks
-```
-
-## Current Measured Results
-
-- 70 tickets processed
-- 44 customer drafts queued
-- 10 knowledge-gap tickets blocked from hallucination
-- 9 themes detected
-- 6 marketing opportunities generated
-- 7 external source groups benchmarked
-- 12 curated external signal mentions
-- 0 unsupported hard-claim guardrail failures
-- About 96% answerability accuracy
-- 100% evidence coverage for answerable tickets
-
-## AI Credential Notes
-
-Live GLM/FPT credentials are optional for review. If credentials are unavailable, describe the AI path honestly:
-
-- The GLM-5.1/FPT provider adapter is implemented.
-- The model is behind a replaceable provider interface.
-- Tests use fake or validated structured outputs and do not require live credentials.
-- When `AI_LIVE_ENABLED=true` and credentials are present, the workflow can use GLM-5.1 for structured, evidence-grounded reply drafting and CS resolution suggestions.
-- CS resolution suggestions use a short live-AI attempt and fall back to deterministic customer-safe wording if the provider is unavailable or slow.
-
-## Troubleshooting
-
-If the frontend says the backend is unavailable, make sure the backend is running on port `8000`.
-
-If you use a different backend port, pass the URL when starting the frontend:
-
-```bash
-NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000 npm run dev
-```
-
-If demo data looks stale, use `Reset demo`. This clears only in-memory demo enquiries; it does not modify the source dataset, docs, metrics, or marketing intelligence.
-
-If you want to run the optional database container:
-
-```bash
-docker compose up -d postgres
-docker compose down
-```
+| Document | Covers |
+|---|---|
+| [Workflow documentation](WORKFLOW_DOCUMENTATION.md) | The workflow explained for non-technical readers |
+| [Product requirements](docs/prd.md) | Scope, requirements, and data model |
+| [Responsible AI](docs/responsible-ai.md) | Failure modes, containment, and escalation |
+| [Dataset guide](docs/sample-dataset.md) | Source files, authority rules, and caveats |
+| [Buyer personas](docs/personas.md) | Persona definitions and mapping rules |
+| [Implementation plan](implementation_plan.md) | Build phases and test gates |
+| [Deployment](deployment.md) | Cloud Run, Vercel, and Railway setup |
+| [Submission summary](SUBMISSION.md) | Challenge submission, impact, and cost estimate |
+| [Demo script](VIDEO_SCRIPT_1_2_MIN.md) | One to two minute walkthrough |
